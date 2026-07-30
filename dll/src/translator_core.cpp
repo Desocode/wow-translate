@@ -1,5 +1,11 @@
 // translator_core.cpp - Translation functionality for WoWTranslate
-// Sends GET requests to translate.googleapis.com (client=gtx) — no API key required
+//
+// PATCHED FORK: instead of Google Translate, this talks to a local Claude-backed sidecar
+// over plain HTTP on loopback. The sidecar speaks Google's `gtx` request/response format
+// verbatim, so everything below this transport layer — the response parser, the result
+// cache, the HTTP 429 handling, and the addon's Lua backoff — is unchanged from upstream.
+//
+// Sidecar: https://github.com/Desocode/wow-translate-claude  (127.0.0.1:8787)
 
 #include <windows.h>
 #include <winhttp.h>
@@ -169,13 +175,18 @@ TranslationClient::~TranslationClient() {
 bool TranslationClient::Initialize() {
     if (initialized) Cleanup();
 
-    const std::string host = "translate.googleapis.com";
-    const int port = 443;
+    // PATCHED: local Claude sidecar instead of translate.googleapis.com:443.
+    // Change these two lines (and the request flags in HttpsGet below) to retarget.
+    const std::string host = "127.0.0.1";
+    const int port = 8787;
 
-    LOG_INFO("Initializing Google Free translation client");
+    LOG_INFO("Initializing Claude sidecar translation client (127.0.0.1:8787)");
 
+    // PATCHED: NO_PROXY rather than DEFAULT_PROXY. DEFAULT_PROXY honours the system proxy
+    // configuration, and loopback is not guaranteed to be on its bypass list — a machine
+    // with a corporate proxy would otherwise try to route 127.0.0.1 through it and fail.
     hSession = WinHttpOpen(L"WoWTranslate/1.0",
-                           WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                           WINHTTP_ACCESS_TYPE_NO_PROXY,
                            WINHTTP_NO_PROXY_NAME,
                            WINHTTP_NO_PROXY_BYPASS,
                            0);
@@ -191,7 +202,7 @@ bool TranslationClient::Initialize() {
     hConnect = WinHttpConnect(hSession, wHost.c_str(),
                               static_cast<INTERNET_PORT>(port), 0);
     if (!hConnect) {
-        LOG_ERROR("Failed to connect to translate.googleapis.com");
+        LOG_ERROR("Failed to connect to the Claude sidecar on 127.0.0.1:8787 - is it running?");
         WinHttpCloseHandle(hSession);
         hSession = nullptr;
         return false;
@@ -282,10 +293,12 @@ string TranslationClient::HttpsGet(const string& path) {
 
     wstring wPath(path.begin(), path.end());
 
+    // PATCHED: 0 instead of WINHTTP_FLAG_SECURE. The sidecar is plain HTTP on loopback, so
+    // there is no TLS handshake and no certificate validation involved at all.
     HINTERNET hRequest = WinHttpOpenRequest(
         hConnect, L"GET", wPath.c_str(), nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE);
+        0);
 
     if (!hRequest) {
         LOG_ERROR("Failed to open GET request");
